@@ -194,6 +194,120 @@ pub async fn apply_service_variable_changes(
     Ok(())
 }
 
+/// What `variable seal` will do, worked out from the current variables
+/// before anything is written.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SealPlan {
+    /// Keys to seal, with the unrendered value they hold now.
+    pub to_seal: BTreeMap<String, String>,
+    /// Keys that are already sealed; sealing them again is a no-op.
+    pub already_sealed: Vec<String>,
+}
+
+/// Decide which of `keys` to seal. Fails if any key is Railway-provided or
+/// not set on the service, so nothing is sealed when the request has a typo.
+pub fn plan_seal(snapshot: &EditSnapshot, keys: &[String]) -> Result<SealPlan> {
+    let mut plan = SealPlan::default();
+    for key in keys {
+        if is_railway_reserved_key(key) {
+            bail!("Cannot seal Railway-provided variable `{key}`");
+        }
+        match snapshot.editable.get(key) {
+            None => bail!("Variable '{key}' not found"),
+            Some(entry) if entry.is_sealed => {
+                if !plan.already_sealed.contains(key) {
+                    plan.already_sealed.push(key.clone());
+                }
+            }
+            Some(entry) => {
+                plan.to_seal.insert(key.clone(), entry.value.clone());
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// The environment patch that seals `to_seal` on `service_id`. The current
+/// value is sent along with `isSealed` so the patch only flips the flag.
+pub fn seal_patch(
+    service_id: &str,
+    to_seal: &BTreeMap<String, String>,
+) -> crate::controllers::config::EnvironmentConfig {
+    use crate::controllers::config::{EnvironmentConfig, ServiceInstance, Variable as ConfigVar};
+
+    let variables = to_seal
+        .iter()
+        .map(|(key, value)| {
+            (
+                key.clone(),
+                Some(ConfigVar {
+                    value: Some(value.clone()),
+                    is_sealed: Some(true),
+                    ..ConfigVar::default()
+                }),
+            )
+        })
+        .collect();
+
+    EnvironmentConfig {
+        services: BTreeMap::from([(
+            service_id.to_string(),
+            ServiceInstance {
+                variables,
+                ..ServiceInstance::default()
+            },
+        )]),
+        ..EnvironmentConfig::default()
+    }
+}
+
+/// Seal variables on a service. Commits the patch directly, or stages it
+/// when the environment already has unmerged changes (same rule as other
+/// environment patches in the CLI).
+pub async fn seal_service_variables(
+    client: &Client,
+    configs: &Configs,
+    project: &queries::RailwayProject,
+    environment_id: &str,
+    service_id: &str,
+    to_seal: &BTreeMap<String, String>,
+) -> Result<crate::controllers::tcp_proxy::PatchMode> {
+    use crate::controllers::tcp_proxy::{PatchMode, patch_mode};
+
+    let patch = seal_patch(service_id, to_seal);
+    let mode = patch_mode(project, environment_id);
+    let keys = to_seal.keys().cloned().collect::<Vec<_>>().join(", ");
+
+    match mode {
+        PatchMode::Commit => {
+            post_graphql::<mutations::EnvironmentPatchCommit, _>(
+                client,
+                configs.get_backboard(),
+                mutations::environment_patch_commit::Variables {
+                    environment_id: environment_id.to_string(),
+                    patch,
+                    commit_message: Some(format!("Seal variables {keys}")),
+                },
+            )
+            .await?;
+        }
+        PatchMode::Stage => {
+            post_graphql::<mutations::EnvironmentStageChanges, _>(
+                client,
+                configs.get_backboard(),
+                mutations::environment_stage_changes::Variables {
+                    environment_id: environment_id.to_string(),
+                    input: patch,
+                    merge: Some(true),
+                },
+            )
+            .await?;
+        }
+    }
+
+    Ok(mode)
+}
+
 /// Reject apply attempts that touch Railway-reserved keys.
 pub fn reject_reserved_keys(
     changes: &[crate::controllers::variable_edit::VarChange],
@@ -510,5 +624,86 @@ mod edit_snapshot_tests {
         }])
         .unwrap_err();
         assert!(err.to_string().contains("RAILWAY_SERVICE_NAME"));
+    }
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+
+    fn snapshot() -> EditSnapshot {
+        EditSnapshot {
+            editable: BTreeMap::from([
+                (
+                    "API_KEY".to_string(),
+                    EditVariableEntry {
+                        value: "sk_live_123".into(),
+                        is_sealed: false,
+                    },
+                ),
+                (
+                    "DATABASE_URL".to_string(),
+                    EditVariableEntry {
+                        value: "${{Postgres.DATABASE_URL}}".into(),
+                        is_sealed: false,
+                    },
+                ),
+                (
+                    "STRIPE_SECRET_KEY".to_string(),
+                    EditVariableEntry {
+                        value: SEALED_TOKEN.into(),
+                        is_sealed: true,
+                    },
+                ),
+            ]),
+            read_only: BTreeMap::from([("RAILWAY_SERVICE_NAME".into(), "api".into())]),
+        }
+    }
+
+    fn keys(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn plans_unsealed_keys_and_skips_sealed_ones() {
+        let plan = plan_seal(&snapshot(), &keys(&["API_KEY", "STRIPE_SECRET_KEY"])).unwrap();
+        assert_eq!(
+            plan.to_seal,
+            BTreeMap::from([("API_KEY".to_string(), "sk_live_123".to_string())])
+        );
+        assert_eq!(plan.already_sealed, vec!["STRIPE_SECRET_KEY".to_string()]);
+    }
+
+    #[test]
+    fn unknown_key_fails_the_whole_request() {
+        let err = plan_seal(&snapshot(), &keys(&["API_KEY", "API_KEYY"])).unwrap_err();
+        assert!(err.to_string().contains("API_KEYY"));
+    }
+
+    #[test]
+    fn railway_provided_keys_cannot_be_sealed() {
+        let err = plan_seal(&snapshot(), &keys(&["RAILWAY_SERVICE_NAME"])).unwrap_err();
+        assert!(err.to_string().contains("Railway-provided"));
+    }
+
+    #[test]
+    fn patch_sets_is_sealed_and_keeps_the_unrendered_value() {
+        let plan = plan_seal(&snapshot(), &keys(&["DATABASE_URL"])).unwrap();
+        let patch = serde_json::to_value(seal_patch("svc-1", &plan.to_seal)).unwrap();
+        assert_eq!(
+            patch,
+            serde_json::json!({
+                "services": {
+                    "svc-1": {
+                        "variables": {
+                            "DATABASE_URL": {
+                                "value": "${{Postgres.DATABASE_URL}}",
+                                "isSealed": true
+                            }
+                        }
+                    }
+                }
+            })
+        );
     }
 }
