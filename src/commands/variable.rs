@@ -2,7 +2,6 @@ use super::*;
 use crate::{
     controllers::{
         project::resolve_service_context,
-        tcp_proxy::PatchMode,
         variable_edit::{
             VarChange, applyable_changes, demo_snapshot, diff_edit_snapshot, edit_file_and_cleanup,
             parse_edit_document, print_variable_plan, require_confirm_destructive, temp_edit_path,
@@ -409,13 +408,12 @@ async fn seal_variables(args: SealArgs) -> Result<()> {
     let plan = plan_seal(&snapshot, &args.keys)?;
 
     let sealed: Vec<String> = plan.to_seal.keys().cloned().collect();
-    let print_json = |mode: Option<PatchMode>| {
+    let print_json = || {
         println!(
             "{}",
             serde_json::json!({
                 "sealed": sealed,
                 "alreadySealed": plan.already_sealed,
-                "staged": mode == Some(PatchMode::Stage),
             })
         );
     };
@@ -428,7 +426,7 @@ async fn seal_variables(args: SealArgs) -> Result<()> {
 
     if plan.to_seal.is_empty() {
         if args.json {
-            print_json(None);
+            print_json();
         }
         return Ok(());
     }
@@ -453,10 +451,11 @@ async fn seal_variables(args: SealArgs) -> Result<()> {
 
     let spinner = create_spinner_if(!args.json, format!("Sealing {fmt_keys}..."));
 
-    let mode = seal_service_variables(
+    // Committed directly even when the environment has staged changes; those
+    // stay staged and untouched (see `seal_service_variables`).
+    seal_service_variables(
         &ctx.client,
         &ctx.configs,
-        &ctx.project,
         &ctx.environment_id,
         &ctx.service_id,
         &plan.to_seal,
@@ -464,18 +463,12 @@ async fn seal_variables(args: SealArgs) -> Result<()> {
     .await?;
 
     if let Some(sp) = spinner {
-        let msg = match mode {
-            PatchMode::Commit => format!("Sealed {fmt_keys}"),
-            PatchMode::Stage => format!(
-                "Staged sealing {fmt_keys} (environment has unmerged changes; deploy to apply)"
-            ),
-        };
-        sp.finish_with_message(msg.clone());
+        sp.finish_with_message(format!("Sealed {fmt_keys}"));
         if !std::io::stderr().is_terminal() {
-            println!("{}", console::strip_ansi_codes(&msg));
+            println!("Sealed {}", sealed.join(", "));
         }
     } else {
-        print_json(Some(mode));
+        print_json();
     }
 
     Ok(())

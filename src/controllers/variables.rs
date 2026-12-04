@@ -261,51 +261,34 @@ pub fn seal_patch(
     }
 }
 
-/// Seal variables on a service. Commits the patch directly, or stages it
-/// when the environment already has unmerged changes (same rule as other
-/// environment patches in the CLI).
+/// Seal variables on a service with `environmentPatchCommit`.
+///
+/// Always commits, even when the environment has staged changes: that
+/// mutation applies only the patch it is given, so anything already staged
+/// stays staged and untouched. (Staging the seal instead would hold it back
+/// until someone deploys the staged changes, and `environmentPatchCommitStaged`
+/// would ship the user's unrelated staged work along with it.)
 pub async fn seal_service_variables(
     client: &Client,
     configs: &Configs,
-    project: &queries::RailwayProject,
     environment_id: &str,
     service_id: &str,
     to_seal: &BTreeMap<String, String>,
-) -> Result<crate::controllers::tcp_proxy::PatchMode> {
-    use crate::controllers::tcp_proxy::{PatchMode, patch_mode};
-
-    let patch = seal_patch(service_id, to_seal);
-    let mode = patch_mode(project, environment_id);
+) -> Result<()> {
     let keys = to_seal.keys().cloned().collect::<Vec<_>>().join(", ");
 
-    match mode {
-        PatchMode::Commit => {
-            post_graphql::<mutations::EnvironmentPatchCommit, _>(
-                client,
-                configs.get_backboard(),
-                mutations::environment_patch_commit::Variables {
-                    environment_id: environment_id.to_string(),
-                    patch,
-                    commit_message: Some(format!("Seal variables {keys}")),
-                },
-            )
-            .await?;
-        }
-        PatchMode::Stage => {
-            post_graphql::<mutations::EnvironmentStageChanges, _>(
-                client,
-                configs.get_backboard(),
-                mutations::environment_stage_changes::Variables {
-                    environment_id: environment_id.to_string(),
-                    input: patch,
-                    merge: Some(true),
-                },
-            )
-            .await?;
-        }
-    }
+    post_graphql::<mutations::EnvironmentPatchCommit, _>(
+        client,
+        configs.get_backboard(),
+        mutations::environment_patch_commit::Variables {
+            environment_id: environment_id.to_string(),
+            patch: seal_patch(service_id, to_seal),
+            commit_message: Some(format!("Seal variables {keys}")),
+        },
+    )
+    .await?;
 
-    Ok(mode)
+    Ok(())
 }
 
 /// Reject apply attempts that touch Railway-reserved keys.
@@ -704,6 +687,56 @@ mod seal_tests {
                     }
                 }
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn seal_commits_only_its_own_patch_and_never_touches_staged_changes() {
+        use crate::testkit::MockBackboard;
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockBackboard::spawn();
+        server.stub(
+            "EnvironmentPatchCommit",
+            serde_json::json!({ "environmentPatchCommit": "commit-1" }),
+        );
+
+        let plan = plan_seal(&snapshot(), &keys(&["API_KEY"])).unwrap();
+        seal_service_variables(
+            &reqwest::Client::new(),
+            &server.configs(&dir),
+            "env-1",
+            "svc-1",
+            &plan.to_seal,
+        )
+        .await
+        .unwrap();
+
+        let commits = server.variables_for("EnvironmentPatchCommit");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0]["environmentId"], "env-1");
+        assert_eq!(commits[0]["commitMessage"], "Seal variables API_KEY");
+        assert_eq!(
+            commits[0]["patch"],
+            serde_json::json!({
+                "services": {
+                    "svc-1": {
+                        "variables": {
+                            "API_KEY": { "value": "sk_live_123", "isSealed": true }
+                        }
+                    }
+                }
+            })
+        );
+
+        // Exactly one request, and it is the commit: nothing is staged and
+        // the staged patch is neither read, merged into, nor committed.
+        assert_eq!(server.hits(), 1);
+        assert!(server.variables_for("EnvironmentStageChanges").is_empty());
+        assert!(
+            server
+                .variables_for("EnvironmentPatchCommitStaged")
+                .is_empty()
         );
     }
 }
