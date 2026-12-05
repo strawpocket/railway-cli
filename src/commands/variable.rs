@@ -9,8 +9,8 @@ use crate::{
         },
         variables::{
             EditSnapshot, SEALED_TOKEN, Variable, apply_service_variable_changes,
-            get_service_variables, get_service_variables_for_edit,
-            get_service_variables_including_sealed, reject_reserved_keys,
+            get_service_variables_for_edit, get_service_variables_including_sealed, plan_seal,
+            reject_reserved_keys, seal_service_variables,
         },
     },
     table::Table,
@@ -23,7 +23,7 @@ use std::io::{IsTerminal, Read};
 /// Manage environment variables for a service
 #[derive(Parser)]
 #[clap(
-    after_help = "Examples:\n\n  railway variable list --service api --json\n  railway variable list --service api --kv\n  railway variable set API_URL=https://example.com --skip-deploys --json\n  echo \"secret\" | railway variable set API_KEY --stdin --skip-deploys --json\n  railway variable delete API_KEY --service api --json\n  railway variable edit\n  railway variable edit --demo\n\nAutomation notes:\n  JSON and KV output include raw variable values. Avoid sharing command output from secret-bearing variable commands.\n  For idempotent deletes, list variables first, check whether the key exists, then delete it.\n  Sealed variables are listed by name with no value (null in JSON, <sealed> in the table). They are already set and nobody can read them back - do not recreate them.\n  `variable edit` opens $EDITOR, then shows an IaC-style diff and asks for confirmation before applying."
+    after_help = "Examples:\n\n  railway variable list --service api --json\n  railway variable list --service api --kv\n  railway variable set API_URL=https://example.com --skip-deploys --json\n  echo \"secret\" | railway variable set API_KEY --stdin --skip-deploys --json\n  railway variable delete API_KEY --service api --json\n  railway variable edit\n  railway variable edit --demo\n  railway variable seal API_KEY --service api --yes --json\n\nAutomation notes:\n  JSON and KV output include raw variable values. Avoid sharing command output from secret-bearing variable commands.\n  For idempotent deletes, list variables first, check whether the key exists, then delete it.\n  Sealed variables are listed by name with no value (null in JSON, <sealed> in the table). They are already set and nobody can read them back - do not recreate them.\n  `variable edit` opens $EDITOR, then shows an IaC-style diff and asks for confirmation before applying."
 )]
 pub struct Args {
     #[clap(subcommand)]
@@ -78,6 +78,9 @@ enum Commands {
 
     /// Bulk-edit variables in $EDITOR, then confirm an IaC-style diff
     Edit(EditArgs),
+
+    /// Seal variables so their values can never be read back (irreversible)
+    Seal(SealArgs),
 }
 
 #[derive(Parser)]
@@ -157,6 +160,33 @@ struct DeleteArgs {
 }
 
 #[derive(Parser)]
+struct SealArgs {
+    /// The variable key(s) to seal
+    #[clap(required = true)]
+    keys: Vec<String>,
+
+    /// The service the variables belong to
+    #[clap(short, long)]
+    service: Option<String>,
+
+    /// The environment the variables are in
+    #[clap(short, long)]
+    environment: Option<String>,
+
+    /// Project ID to use (defaults to linked project)
+    #[clap(short = 'p', long, value_name = "PROJECT_ID")]
+    project: Option<String>,
+
+    /// Skip the confirmation prompt. Sealing cannot be undone.
+    #[clap(short = 'y', long)]
+    yes: bool,
+
+    /// Output in JSON format
+    #[clap(long)]
+    json: bool,
+}
+
+#[derive(Parser)]
 struct EditArgs {
     /// The service to edit variables for
     #[clap(short, long)]
@@ -198,6 +228,7 @@ pub async fn command(args: Args) -> Result<()> {
             Commands::Set(set_args) => set_variable(set_args).await,
             Commands::Delete(delete_args) => delete_variable(delete_args).await,
             Commands::Edit(edit_args) => edit_variables(edit_args).await,
+            Commands::Seal(seal_args) => seal_variables(seal_args).await,
         };
     }
 
@@ -353,6 +384,91 @@ async fn delete_variable(args: DeleteArgs) -> Result<()> {
         sp.finish_with_message(format!("Deleted variable {}", args.key.bold()));
     } else {
         println!("{}", serde_json::json!({"key": args.key, "deleted": true}));
+    }
+
+    Ok(())
+}
+
+async fn seal_variables(args: SealArgs) -> Result<()> {
+    if !args.yes && (!std::io::stdout().is_terminal() || crate::telemetry::is_agent()) {
+        bail!(
+            "Sealing a variable cannot be undone. Re-run with --yes to confirm in non-interactive mode."
+        );
+    }
+
+    let ctx = resolve_service_context(args.project, args.service, args.environment).await?;
+    let snapshot = get_service_variables_for_edit(
+        &ctx.client,
+        &ctx.configs,
+        ctx.project.id.clone(),
+        ctx.environment_id.clone(),
+        ctx.service_id.clone(),
+    )
+    .await?;
+    let plan = plan_seal(&snapshot, &args.keys)?;
+
+    let sealed: Vec<String> = plan.to_seal.keys().cloned().collect();
+    let print_json = || {
+        println!(
+            "{}",
+            serde_json::json!({
+                "sealed": sealed,
+                "alreadySealed": plan.already_sealed,
+            })
+        );
+    };
+
+    if !args.json {
+        for key in &plan.already_sealed {
+            eprintln!("{} is already sealed", key.bold());
+        }
+    }
+
+    if plan.to_seal.is_empty() {
+        if args.json {
+            print_json();
+        }
+        return Ok(());
+    }
+
+    let fmt_keys = sealed
+        .iter()
+        .map(|k| k.bold().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if !args.yes {
+        let prompt = format!(
+            "Seal {} on {}? Sealed values can never be read back, by anyone. This cannot be undone.",
+            sealed.join(", "),
+            ctx.service_name
+        );
+        // Default No: this is irreversible.
+        if !prompt_confirm_with_default(&prompt, false)? {
+            bail!("No variables sealed.");
+        }
+    }
+
+    let spinner = create_spinner_if(!args.json, format!("Sealing {fmt_keys}..."));
+
+    // Committed directly even when the environment has staged changes; those
+    // stay staged and untouched (see `seal_service_variables`).
+    seal_service_variables(
+        &ctx.client,
+        &ctx.configs,
+        &ctx.environment_id,
+        &ctx.service_id,
+        &plan.to_seal,
+    )
+    .await?;
+
+    if let Some(sp) = spinner {
+        sp.finish_with_message(format!("Sealed {fmt_keys}"));
+        if !std::io::stderr().is_terminal() {
+            println!("Sealed {}", sealed.join(", "));
+        }
+    } else {
+        print_json();
     }
 
     Ok(())
